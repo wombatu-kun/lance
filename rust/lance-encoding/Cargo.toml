@@ -54,6 +54,7 @@ rand_xoshiro = { workspace = true }
 proptest.workspace = true
 
 [features]
+issue6027_profile = []
 default = ["lz4", "zstd", "bitpacking", "pcodec"]
 # Retained for compatibility; protobuf sources are now checked in.
 protoc = []

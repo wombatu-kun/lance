@@ -1226,14 +1226,51 @@ impl PerValueCompressor for CompressedBufferEncoder {
     }
 }
 
+fn probe_page_range(offsets: &[u8], bits: u8) -> Option<std::ops::Range<usize>> {
+    if !matches!(bits, 32 | 64) {
+        return None;
+    }
+    let width = usize::from(bits / 8);
+    if !offsets.len().is_multiple_of(width) {
+        return None;
+    }
+    let last = (offsets.len() / width).checked_sub(1)?;
+    Some(
+        usize::try_from(read_offset(offsets, 0, bits)?).ok()?
+            ..usize::try_from(read_offset(offsets, last, bits)?).ok()?,
+    )
+}
+
 impl VariablePerValueDecompressor for CompressedBufferEncoder {
+    fn accepts_page_offsets(&self, _bits_per_offset: u8, _page_bytes: usize) -> bool {
+        true
+    }
+    fn appended_size_for_page_offsets(&self, data: &[u8], offsets: &[u8], bits: u8) -> Option<u64> {
+        let selected = data.get(probe_page_range(offsets, bits)?)?;
+        sum_decompressed_sizes(selected, offsets, bits, |v| {
+            self.compressor.exact_decompressed_size_of_value(v)
+        })
+    }
     fn allocates_output(&self) -> bool {
         true
     }
 
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock> {
         let data_bytes = &data.data;
-        let mut decompressed = Vec::with_capacity(data_bytes.len() * 2);
+        let source_len = if crate::issue6027_trial() {
+            probe_page_range(&data.offsets, data.bits_per_offset)
+                .and_then(|range| data_bytes.as_ref().get(range))
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "compressed_variable_width",
+                        "invalid input offset window",
+                    )
+                })?
+                .len()
+        } else {
+            data_bytes.len()
+        };
+        let mut decompressed = Vec::with_capacity(source_len * 2);
 
         let new_offsets = match data.bits_per_offset {
             32 => self.per_value_decompress(

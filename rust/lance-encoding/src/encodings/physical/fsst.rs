@@ -210,6 +210,15 @@ impl FsstPerValueDecompressor {
 }
 
 impl VariablePerValueDecompressor for FsstPerValueDecompressor {
+    fn accepts_page_offsets(&self, bits_per_offset: u8, page_bytes: usize) -> bool {
+        // FSST consumes signed Arrow offsets. A batch can fit even if the page does not.
+        (bits_per_offset == 64 || i32::try_from(page_bytes).is_ok())
+            && self.inner_decompressor.passes_through_page_offsets()
+            && self
+                .decompressor
+                .as_ref()
+                .is_ok_and(|codec| codec.uses_symbols())
+    }
     fn allocates_output(&self) -> bool {
         true
     }
@@ -235,8 +244,12 @@ impl VariablePerValueDecompressor for FsstPerValueDecompressor {
                     .offsets
                     .borrow_to_typed_slice::<i32>();
                 let offsets = &offsets.as_ref()[..num_offsets.min(offsets.len())];
-                let (mut decompress_bytes_buf, decompress_offset_buf) = decompressor
-                    .decompress_into(bytes, offsets)
+                let (mut decompress_bytes_buf, decompress_offset_buf) =
+                    if crate::issue6027_trial() && decompressor.uses_symbols() {
+                        decompressor.decompress_page_window(bytes, offsets)
+                    } else {
+                        decompressor.decompress_into(bytes, offsets)
+                    }
                     .map_err(map_fsst_error)?;
                 // The values become the batch's buffer, so release the unused 8x headroom
                 decompress_bytes_buf.shrink_to_fit();
@@ -254,8 +267,12 @@ impl VariablePerValueDecompressor for FsstPerValueDecompressor {
                     .offsets
                     .borrow_to_typed_slice::<i64>();
                 let offsets = &offsets.as_ref()[..num_offsets.min(offsets.len())];
-                let (mut decompress_bytes_buf, decompress_offset_buf) = decompressor
-                    .decompress_into(bytes, offsets)
+                let (mut decompress_bytes_buf, decompress_offset_buf) =
+                    if crate::issue6027_trial() && decompressor.uses_symbols() {
+                        decompressor.decompress_page_window(bytes, offsets)
+                    } else {
+                        decompressor.decompress_into(bytes, offsets)
+                    }
                     .map_err(map_fsst_error)?;
                 // The values become the batch's buffer, so release the unused 8x headroom
                 decompress_bytes_buf.shrink_to_fit();

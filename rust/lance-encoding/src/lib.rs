@@ -172,3 +172,18 @@ impl EncodingsIo for BufferScheduler {
         .boxed()
     }
 }
+
+#[cfg(feature = "issue6027_profile")]
+pub mod issue6027;
+static TRIAL_ARM: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+fn trial_arm() -> &'static std::sync::atomic::AtomicBool {
+    TRIAL_ARM.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(std::env::var("LANCE_6027_TRIAL").as_deref() == Ok("1"))
+    })
+}
+pub fn issue6027_trial() -> bool {
+    trial_arm().load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn issue6027_set_trial(enabled: bool) {
+    trial_arm().store(enabled, std::sync::atomic::Ordering::Relaxed);
+}

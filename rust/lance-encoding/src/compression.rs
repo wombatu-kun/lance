@@ -1588,6 +1588,16 @@ pub enum VariableWidthOffsets {
 }
 
 pub trait VariablePerValueDecompressor: std::fmt::Debug + Send + Sync {
+    /// Whether a batch may reference offsets into a page of this size.
+    fn accepts_page_offsets(&self, _bits_per_offset: u8, _page_bytes: usize) -> bool {
+        false
+    }
+    fn passes_through_page_offsets(&self) -> bool {
+        false
+    }
+    fn appended_size_for_page_offsets(&self, data: &[u8], offsets: &[u8], bits: u8) -> Option<u64> {
+        self.appended_size(data, offsets, bits)
+    }
     /// Decompress one or more values
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock>;
 

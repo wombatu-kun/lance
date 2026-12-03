@@ -1380,6 +1380,51 @@ impl FsstDecompressor {
         })
     }
 
+    /// Whether the stored symbols are used for this page.
+    pub fn uses_symbols(&self) -> bool {
+        self.decoder_switch_on
+    }
+
+    /// Decode values addressed by page-relative offsets, retaining only their output.
+    pub fn decompress_page_window<T: OffsetSizeTrait>(
+        &self,
+        page: &[u8],
+        offsets: &[T],
+    ) -> io::Result<(Vec<u8>, Vec<T>)> {
+        let Some((&first, &last)) = offsets.first().zip(offsets.last()) else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let start = offset_to_usize(first)?;
+        let end = offset_to_usize(last)?;
+        let len = end
+            .checked_sub(start)
+            .filter(|_| end <= page.len())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "FSST offset window exceeds page bounds",
+                )
+            })?;
+        if start == 0 && end == page.len() {
+            return self.decompress_into(page, offsets);
+        }
+        if !self.decoder_switch_on {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "page window requires active FSST symbols",
+            ));
+        }
+        let capacity = len.checked_mul(8).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "FSST output length overflow")
+        })?;
+        let mut bytes = Vec::with_capacity(capacity);
+        let mut out_offsets = Vec::with_capacity(offsets.len());
+        // The decoder checks each offset against the end of this slice. Every
+        // accepted code starts at or after start and contributes at most eight bytes.
+        decompress_bulk(self, &page[..end], offsets, &mut bytes, &mut out_offsets)?;
+        Ok((bytes, out_offsets))
+    }
+
     /// Decompress into newly allocated buffers without zero-initializing spare capacity.
     pub fn decompress_into<T: OffsetSizeTrait>(
         &self,
@@ -2483,6 +2528,13 @@ But exactly how the acquaintance and friendship came about, we cannot say.";
         let (dec2, off2) = decoder
             .decompress_into(&compressed[split_byte..], &second_offsets)
             .unwrap();
+
+        assert_eq!(
+            decoder
+                .decompress_page_window(&compressed, &compressed_offsets[mid..])
+                .unwrap(),
+            (dec2.clone(), off2.clone())
+        );
 
         for i in 0..mid {
             assert_eq!(

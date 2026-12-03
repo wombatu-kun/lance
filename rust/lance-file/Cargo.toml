@@ -50,6 +50,7 @@ test-log.workspace = true
 libc.workspace = true
 
 [features]
+issue6027_profile = ["lance-encoding/issue6027_profile"]
 # Retained for compatibility; protobuf sources are now checked in.
 protoc = []
 

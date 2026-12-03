@@ -1064,6 +1064,8 @@ impl VariableFullZipDecoder {
             )));
         }
 
+        #[cfg(feature = "issue6027_profile")]
+        let probe_start = std::time::Instant::now();
         let mut rebased_offsets = Vec::with_capacity(offsets_slice.len());
         for &offset in offsets_slice {
             if offset < base {
@@ -1076,6 +1078,8 @@ impl VariableFullZipDecoder {
 
         let sliced_data = data.slice_with_length(data_start, data_end - data_start);
         let rebased_offsets = LanceBuffer::reinterpret_vec(rebased_offsets);
+        #[cfg(feature = "issue6027_profile")]
+        crate::issue6027::observe(probe_start, rebased_offsets.len());
         Ok((sliced_data, rebased_offsets))
     }
 
@@ -1707,6 +1711,7 @@ impl StructuralPageDecoder for VariableFullZipDecoder {
                 decompressor: self.decompressor.clone(),
                 data,
                 offsets,
+                uses_page_offsets: false,
                 bits_per_offset: self.bits_per_offset,
                 num_visible_items,
                 rep,
@@ -1750,9 +1755,16 @@ impl StructuralPageDecoder for VariableFullZipDecoder {
         let offsets = self
             .offsets
             .slice_with_length(offset_start, offset_end - offset_start);
-        // Keep each partial batch's variable data buffer bounded to the selected rows.
-        let (data, offsets) =
-            Self::slice_batch_data_and_rebase_offsets(&self.data, &offsets, self.bits_per_offset)?;
+        let uses_page_offsets = crate::issue6027_trial()
+            && self.full_page_zero_copy_valid
+            && self
+                .decompressor
+                .accepts_page_offsets(self.bits_per_offset, self.data.len());
+        let (data, offsets) = if uses_page_offsets {
+            (self.data.clone(), offsets)
+        } else {
+            Self::slice_batch_data_and_rebase_offsets(&self.data, &offsets, self.bits_per_offset)?
+        };
         // Copy into a compact buffer so each partial output batch owns only what it references,
         // unless the decompressor writes its output to new buffers anyway.
         let data = if self.decompressor.allocates_output() {
@@ -1768,6 +1780,7 @@ impl StructuralPageDecoder for VariableFullZipDecoder {
             decompressor: self.decompressor.clone(),
             data,
             offsets,
+            uses_page_offsets,
             bits_per_offset: self.bits_per_offset,
             num_visible_items,
             rep,
@@ -1786,6 +1799,7 @@ struct VariableFullZipDecodeTask {
     decompressor: Arc<dyn VariablePerValueDecompressor>,
     data: LanceBuffer,
     offsets: LanceBuffer,
+    uses_page_offsets: bool,
     bits_per_offset: u8,
     num_visible_items: u64,
     rep: ScalarBuffer<u16>,
@@ -1849,13 +1863,19 @@ impl DecodePageTask for VariableFullZipDecodeTask {
         if self.offsets.len() as u64 != expected_offsets_bytes {
             return None;
         }
-        Some(VariablePageDecodePlan {
-            num_values: self.num_visible_items,
-            decompressed_bytes: self.decompressor.appended_size(
+        let decompressed_bytes = if self.uses_page_offsets {
+            self.decompressor.appended_size_for_page_offsets(
                 &self.data,
                 &self.offsets,
                 self.bits_per_offset,
-            )?,
+            )
+        } else {
+            self.decompressor
+                .appended_size(&self.data, &self.offsets, self.bits_per_offset)
+        }?;
+        Some(VariablePageDecodePlan {
+            num_values: self.num_visible_items,
+            decompressed_bytes,
             bits_per_offset: self.bits_per_offset,
         })
     }
@@ -2089,6 +2109,7 @@ pub(super) mod tests {
             decompressor,
             data: LanceBuffer::from(data),
             offsets,
+            uses_page_offsets: false,
             bits_per_offset,
             num_visible_items,
             rep: LanceBuffer::empty().borrow_to_typed_slice(),
@@ -2987,6 +3008,17 @@ pub(super) mod tests {
         let planned = decoder.plan_decoded_bytes(3).unwrap()[1];
         let actual = decoder.drain(3).unwrap().decode().unwrap();
         assert_eq!(planned, actual.data_size);
+    }
+
+    #[test]
+    fn test_fsst_page_offsets_fit_signed_arrow_width() {
+        let compressor = FsstPerValueEncoder::new(Box::new(VariableEncoder::default()));
+        let text = "a repeated phrase for active FSST symbols ".repeat(1024);
+        let page = compressed_variable_full_zip(&compressor, &[&text]);
+        let max_i32 = i32::MAX as usize;
+        assert!(page.decompressor.accepts_page_offsets(32, max_i32));
+        assert!(!page.decompressor.accepts_page_offsets(32, max_i32 + 1));
+        assert!(page.decompressor.accepts_page_offsets(64, max_i32 + 1));
     }
 
     #[test]
