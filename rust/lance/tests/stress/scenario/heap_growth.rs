@@ -194,7 +194,6 @@ impl Body for Cycles {
             versions_stay_listed: true,
             indices_cover_the_model: true,
             digests: false,
-            hidden_files_fail: false,
         }
     }
 

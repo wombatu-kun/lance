@@ -6,10 +6,12 @@
 
 use crate::engine::data::{SMALL, Scale};
 use crate::engine::ops::{IndexKind, Op};
-use crate::engine::run::ORPHAN;
+use crate::engine::run::{ORPHAN, RECENT_ORPHANS};
 use crate::engine::steps::{
-    self, COLUMN_MISMATCH, HANG, MODEL_MISMATCH, OpMix, PANIC, StepCheck, StepPlanner, StepRules,
-    TASK_LEAK, TMP_LEAK, TROUBLE, storage_calls,
+    self, COLUMN_MISMATCH, DAMAGED_INDEX, FAILED_APPEND_FILES, FAILED_FRAGMENT, FAILED_INDEX_FILES,
+    HANG, MODEL_MISMATCH, OpMix, PANIC, PENDING_APPEND_FILES, PENDING_INDEX_FILES,
+    PENDING_TRANSACTION, SKIPPED_OPTIMIZATION, StepCheck, StepPlanner, StepRules, TASK_LEAK,
+    TMP_LEAK, TROUBLE, storage_calls,
 };
 use crate::engine::{Body, PlanInput, PlanRng, StoreChoice};
 use crate::incidents::{Area, Incident, Method};
@@ -26,6 +28,15 @@ self_tests! {
     model_mismatch: MODEL_MISMATCH,
     column_mismatch: COLUMN_MISMATCH,
     orphan: ORPHAN,
+    recent_orphans: RECENT_ORPHANS,
+    failed_index_files: FAILED_INDEX_FILES,
+    damaged_index: DAMAGED_INDEX,
+    failed_fragment: FAILED_FRAGMENT,
+    pending_transaction: PENDING_TRANSACTION,
+    failed_append_files: FAILED_APPEND_FILES,
+    pending_append_files: PENDING_APPEND_FILES,
+    pending_index_files: PENDING_INDEX_FILES,
+    skipped_optimization: SKIPPED_OPTIMIZATION,
 }
 
 struct StorageFaults;
@@ -103,7 +114,54 @@ impl Scenario for StorageFaults {
     }
 
     fn plan(&self, rng: &mut PlanRng, input: &PlanInput<'_>) -> Box<dyn Body> {
-        Box::new(steps::plan(self, rng, input))
+        let mut body = steps::plan(self, rng, input);
+        // The first build gives the replacement an older index to preserve
+        // and the optimization a segment to open after the append.
+        let Some(test) = input.self_test else {
+            return Box::new(body);
+        };
+        let index = Op::CreateIndex(IndexKind::BTree);
+        let append = Op::Append {
+            first_id: input.header.initial_rows,
+            rows: if *test == FAILED_FRAGMENT {
+                SMALL.rows_per_file as i64 + 1
+            } else {
+                SMALL.added_rows.0 as i64
+            },
+        };
+        let (op, area) = if [DAMAGED_INDEX, FAILED_INDEX_FILES].contains(test) {
+            (index, Area::Indices)
+        } else if *test == FAILED_FRAGMENT {
+            (append, Area::Data)
+        } else if *test == FAILED_APPEND_FILES {
+            (append, Area::Transactions)
+        } else if *test == PENDING_APPEND_FILES {
+            (append, Area::Manifests)
+        } else if [PENDING_INDEX_FILES, PENDING_TRANSACTION].contains(test) {
+            (index, Area::Manifests)
+        } else if *test == SKIPPED_OPTIMIZATION {
+            (Op::OptimizeIndices, Area::Indices)
+        } else {
+            return Box::new(body);
+        };
+        let steps = &mut body.steps;
+        steps[0].op = index;
+        let (target, method) = if *test == SKIPPED_OPTIMIZATION {
+            steps[1].op = append;
+            (2, Method::Get)
+        } else {
+            (1, Method::Put)
+        };
+        steps[target].op = op;
+        steps[target].incident = Some(Incident::Fail {
+            method,
+            area,
+            nth: if *test == FAILED_FRAGMENT { 2 } else { 1 },
+            after_call: *test == FAILED_INDEX_FILES || *test == FAILED_FRAGMENT,
+            sticky: *test == SKIPPED_OPTIMIZATION,
+            blind: area == Area::Manifests,
+        });
+        Box::new(body)
     }
 }
 

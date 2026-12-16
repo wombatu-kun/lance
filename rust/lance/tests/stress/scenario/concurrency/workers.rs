@@ -696,7 +696,7 @@ pub async fn run_op(
             }
             None => attempt(context, handle, op).await,
         };
-        let fired = handle.state.disarm();
+        let (fired, _) = handle.state.disarm();
         let waited = handle.state.take_gate_waits();
         // An operation that found nothing to do never got to the point, whichever
         // of the racers that is, so it says nothing about the point. A cleanup
@@ -1131,7 +1131,7 @@ pub async fn run_reader(
         _ => unreachable!("every kind but a fresh open has a handle"),
     }
     if let (Some(state), Some(hold)) = (&state, &plan.hold) {
-        let fired = state.disarm();
+        let (fired, _) = state.disarm();
         let waited = state.take_gate_waits();
         context.journal.line(format_args!(
             "step={n} hold=hold:reader_{}:{} reader={index} until={} fired={fired} waited={waited}",

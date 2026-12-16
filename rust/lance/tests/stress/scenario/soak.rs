@@ -87,6 +87,7 @@ use lance_core::cache::CacheStats;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
+use lance_io::spill::{LocalSpillStore, SpillMetrics};
 use tokio::sync::{Mutex as TurnLock, RwLock, RwLockReadGuard};
 use tokio::task::{JoinError, JoinSet};
 
@@ -791,7 +792,6 @@ impl Body for SoakPlan {
             versions_stay_listed: true,
             indices_cover_the_model: false,
             digests: false,
-            hidden_files_fail: true,
         }
     }
 
@@ -824,6 +824,7 @@ fn initial_source(
 /// What the workers and the samples share.
 pub struct Shared {
     session: Arc<Session>,
+    spill_metrics: Arc<SpillMetrics>,
     /// Where a worker opens the dataset again.
     uri: String,
     schema: SchemaRef,
@@ -1460,11 +1461,12 @@ impl Run {
         .await
         .map_err(|error| fail("unreadable", 1, error))?;
         let started = Instant::now();
-        let session = Arc::new(Session::new(
-            INDEX_CACHE_BYTES,
-            METADATA_CACHE_BYTES,
-            Default::default(),
-        ));
+        let spills = LocalSpillStore::default();
+        let spill_metrics = spills.metrics();
+        let session = Arc::new(
+            Session::new(INDEX_CACHE_BYTES, METADATA_CACHE_BYTES, Default::default())
+                .with_spill_store(Arc::new(spills)),
+        );
         let sink = Arc::new(IncidentState::new(
             self.root.clone(),
             Path::new("/dev/null"),
@@ -1507,6 +1509,7 @@ impl Run {
             .map_err(|error| fail("unreadable", 1, error))?;
         let shared = Arc::new(Shared {
             session,
+            spill_metrics,
             uri: self.uri.clone(),
             schema: schema(false),
             data_seed: self.header.data_seed,
@@ -1635,7 +1638,13 @@ impl Run {
             Box::leak(vec![1u8; SELF_TEST_LEAK].into_boxed_slice());
         }
         let timeout = SAMPLE_QUIET.min(self.quiet);
-        let (snapshot, waited) = settle(&self.tmp, SAMPLE_STILL, timeout).await;
+        let (snapshot, waited) =
+            settle(&self.tmp, &shared.spill_metrics, SAMPLE_STILL, timeout).await;
+        let spill = shared.spill_metrics.snapshot();
+        self.journal.line(format_args!(
+            "step={n} soak scratch files_created={} live_files={} charged_bytes={} tmp_files={} tmp_dirs={}",
+            spill.files_created, spill.live_files, spill.charged_bytes, snapshot.tmp_files.len(), snapshot.tmp_dirs
+        ));
         if waited >= timeout {
             // Measured all the same, with what was still starting or ending.
             self.observe(n, "soak_unsettled");

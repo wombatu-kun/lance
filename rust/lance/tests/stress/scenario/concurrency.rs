@@ -372,7 +372,6 @@ impl Body for RoundsPlan {
             versions_stay_listed: false,
             indices_cover_the_model: false,
             digests: false,
-            hidden_files_fail: false,
         }
     }
 

@@ -15,8 +15,13 @@
 //! `storage_faults` injects object store errors into appends, deletes, index
 //! builds and optimizations, cleanups and the commits of all of them, either
 //! before a request or after it (a lost response), on a `shared-memory://`
-//! dataset that a separate session reads back without faults. `cancellation`
-//! drops the same operations at a named point: a storage call, an index build
+//! dataset that a separate session reads back without faults. Before retry,
+//! a failed index build or a rejected append commit must leave the previous
+//! files intact and no new output. Once a manifest PUT can still land, its
+//! files must stay, even if a verification read did not find the manifest.
+//! A failed fragment PUT can lose its reply before the append owns the file.
+//!
+//! `cancellation` drops the same operations at a storage call, an index build
 //! stage or a written fragment, on a local or a `shared-memory://` dataset.
 //!
 //! `slow_storage` slows the store under the same operations, on a
@@ -43,11 +48,10 @@
 //! `file-object-store://`, which lets every write meet a point. A seed goes on
 //! in a new process, which first checks what the dead one left behind and then
 //! concludes the step: the dataset must read as if the death was a clean end of
-//! that step, and a cleanup at the end must remove everything the death left
-//! that it can see. A write through a local object store goes by way of a file
-//! `name#digits`, which its listings hide: those are only reported, in the
-//! `hidden_after_kill` and `hidden_after_cleanup` observations, except in `soak`,
-//! where nothing interrupts a write and one fails the seed as `orphans`.
+//! that step. A local write can leave a hidden `name#digits` staging file
+//! (`hidden_after_kill`). Full cleanup must remove it. A remaining file
+//! (`hidden_after_cleanup`) fails the seed as `orphans`, as do unreferenced
+//! transactions and deletions even when newer than every retained version.
 //! Each death replays exactly, except for one in flight.
 //!
 //! `memory_limits` runs on the plain local path, in a cgroup of its own, below a
@@ -59,7 +63,8 @@
 //! Checks and retries run without a limit, so a budget concerns one operation.
 //! A seed fixes the limits, not the moment of a kill, which is why the first
 //! scenario is there too: kills land on allocation peaks and rarely in a commit.
-//! Both turn on Lance's memory events and check them against what happened.
+//! Both check memory events for writes, deletes, merge inserts, index builds,
+//! compactions and index optimizations against their stages, limits and commits.
 //!
 //! `heap_growth` repeats one cycle of work on a steady number of rows and
 //! compares the heap after the cycles, with every handle dropped. It counts what
@@ -122,9 +127,8 @@
 //! before manifests, so one that stopped half way can leave a version it expired
 //! listed without some of its files, which shows as the `expired_version_broken`
 //! observation. An index optimization that returned Ok must leave no fragment
-//! out of an index, on a stale handle none that its version held. Lance skips an
-//! index it fails to open and still returns Ok, so after an injected error
-//! reading index files that shows as the `optimize_left_unindexed` observation.
+//! out of an index, on a stale handle none that its version held. A failed
+//! segment read cannot excuse incomplete coverage after a successful return.
 //! An operation that returned an error must not have committed unless it
 //! reported its status as unknown, one that did not commit must succeed when
 //! retried, and no tokio task, temporary file or descriptor may be left behind.
@@ -150,11 +154,13 @@
 //! vector index, and how often compaction, index optimization and the merging of
 //! index segments were drawn and gave up. After every sample a cleanup that may
 //! delete unverified files must leave no unreferenced file, and every fourth one
-//! the dataset must read as the rows of every class. A cache may never hold more
-//! than its capacity, from the middle third of the run to the last no series may
-//! grow by more than its tolerance, and once the workers stop, merging the
-//! segments of every index and then compacting must leave one fragment, which one
-//! segment of each index covers; each fails the seed as `soak_growth`. The heap is the series that matters, and what malloc has
+//! the dataset must read as the rows of every class. The session's spill store
+//! keeps one empty directory after its first spill until the session closes.
+//! A cache may never exceed its capacity. From the middle third of the run to
+//! the last, no series may grow by more than its tolerance. After the workers
+//! stop, merging every index and compacting must leave one fragment covered by
+//! one segment of each index. A violation fails the seed as `soak_growth`.
+//! The heap is the series that matters, and what malloc has
 //! handed out adds what C code holds. The resident set goes into `soak.csv` as
 //! well, but no verdict reads it: glibc keeps the top of every thread's arena,
 //! which `malloc_trim` does not give back, so it wanders by tens of MiB with

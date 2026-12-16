@@ -4,7 +4,7 @@
 //! The step engine: a plan of single operations, each meeting its incident or limit,
 //! and the checks after each.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self};
 use std::ops::Range;
@@ -18,13 +18,14 @@ use futures::FutureExt;
 use lance::Dataset;
 use lance::index::DatasetIndexExt;
 use object_store::GetOptions;
+use object_store::path::Path as ObjectPath;
 use roaring::RoaringBitmap;
 use tokio::sync::Notify;
 
 use crate::harness::{CALLS_LOG, STEPS_LOG, SeedReport, field};
 use crate::incidents::{
     Area, CRASH_FIRED, CancelWhen, Death, Delay, HangPoint, Incident, IncidentState, Method,
-    kill_this_process,
+    PutAttempt, kill_this_process,
 };
 use crate::knobs::{Class, Key, Knob, Knobs};
 use crate::leaks::{Snapshot, TmpWatch, files_below, heap_peak_bytes, start_heap_peak};
@@ -85,6 +86,68 @@ pub const COLUMN_MISMATCH: SelfTest = SelfTest {
     expected: &["content"],
     reason: None,
     verify: nothing_more,
+};
+
+pub const FAILED_INDEX_FILES: SelfTest = SelfTest {
+    name: "failed_index_files",
+    expected: &["orphans"],
+    reason: Some("left files before retry: [\"_indices/"),
+    verify: nothing_more,
+};
+
+pub const FAILED_APPEND_FILES: SelfTest = SelfTest {
+    name: "failed_append_files",
+    expected: &["orphans"],
+    reason: Some("left files before retry: [\"data/"),
+    verify: nothing_more,
+};
+
+pub const PENDING_APPEND_FILES: SelfTest = SelfTest {
+    name: "pending_append_files",
+    expected: &["missing_files"],
+    reason: Some("reclaimed data/"),
+    verify: nothing_more,
+};
+
+pub const PENDING_INDEX_FILES: SelfTest = SelfTest {
+    name: "pending_index_files",
+    expected: &["missing_files"],
+    reason: Some("reclaimed _indices/"),
+    verify: nothing_more,
+};
+
+pub const PENDING_TRANSACTION: SelfTest = SelfTest {
+    name: "pending_transaction",
+    expected: &["missing_files"],
+    reason: Some("reclaimed _transactions/"),
+    verify: nothing_more,
+};
+
+pub const DAMAGED_INDEX: SelfTest = SelfTest {
+    name: "damaged_index",
+    expected: &["missing_files"],
+    reason: Some("changed earlier file _indices/"),
+    verify: nothing_more,
+};
+
+pub const FAILED_FRAGMENT: SelfTest = SelfTest {
+    name: "failed_fragment",
+    expected: &["orphans"],
+    reason: Some("left files before retry: [\"data/"),
+    verify: nothing_more,
+};
+
+pub const SKIPPED_OPTIMIZATION: SelfTest = SelfTest {
+    name: "skipped_optimization",
+    expected: &["lost_commit"],
+    reason: Some("idx_category misses fragments"),
+    verify: |report| {
+        assert!(report.journal.lines().any(|line| {
+            line.contains("verdict incident=fail:get:indices:")
+                && field(line, "fired").is_some_and(|count| count != "0")
+                && line.contains("outcome=ok committed=false")
+        }));
+    },
 };
 
 /// A SIGKILL nobody planned: the seed must end there.
@@ -273,6 +336,8 @@ struct StepEnd {
     fired: u64,
     /// The version a fresh open landed on right after a cancellation.
     right_after: Option<u64>,
+    /// Prior files of a write targeted by a storage fault.
+    write_files: Option<WriteFiles>,
 }
 
 /// A check that a scenario adds to the steps of the step engine, with what it
@@ -297,14 +362,14 @@ pub trait StepCheck: Sync {
         state: Arc<IncidentState>,
     ) -> Result<(), String>;
 
-    /// Checks a step right after its verdict, whichever process concludes it.
-    fn after_step(
+    /// Checks each attempt in its own phase, whichever process concludes it.
+    fn after_attempt(
         &self,
         run: &Run,
         n: usize,
         step: &Step,
         outcome: &Outcome,
-        committed: bool,
+        versions_added: u64,
     ) -> Result<(), Failure>;
 }
 
@@ -374,7 +439,6 @@ impl Body for StepsBody {
             versions_stay_listed: true,
             indices_cover_the_model: true,
             digests: true,
-            hidden_files_fail: false,
         }
     }
 
@@ -817,6 +881,122 @@ const CLEANUP_DELETIONS: [(Area, u64); 5] = [
     (Area::Manifests, 2),
 ];
 
+/// One writer, on the fault-injecting memory store. Compare the entire area
+/// before retry or dataset cleanup can mask a leak or destroy earlier work.
+struct WriteFiles {
+    prefix: &'static str,
+    before: BTreeMap<String, i64>,
+    puts: Vec<PutAttempt>,
+}
+
+impl WriteFiles {
+    async fn before(run: &Run, n: usize, step: &Step) -> Result<Option<Self>, Failure> {
+        let Some(Incident::Fail { .. }) = step.incident else {
+            return Ok(None);
+        };
+        let prefix = match step.op {
+            Op::CreateIndex(_) => "_indices/",
+            Op::Append { .. } => "data/",
+            _ => return Ok(None),
+        };
+        let mut before = file_sizes(run.open_verifier(n).await?.all_files().await)
+            .await
+            .map_err(|error| fail("unreadable", n, error))?;
+        before.retain(|path, _| path.starts_with(prefix) || path.starts_with("_transactions/"));
+        Ok(Some(Self {
+            prefix,
+            before,
+            puts: Vec::new(),
+        }))
+    }
+
+    async fn check(
+        self,
+        run: &Run,
+        n: usize,
+        step: &Step,
+        status_unknown: bool,
+    ) -> Result<(), Failure> {
+        let after = file_sizes(run.open_verifier(n).await?.all_files().await)
+            .await
+            .map_err(|error| fail("unreadable", n, error))?;
+        for (path, size) in &self.before {
+            if after.get(path) != Some(size) {
+                return Err(fail(
+                    "missing_files",
+                    n,
+                    format_args!(
+                        "{} changed earlier file {path} of size {size} to {:?}",
+                        step.op,
+                        after.get(path)
+                    ),
+                ));
+            }
+        }
+        let attempted_manifest = self.puts.iter().any(|put| put.area == Area::Manifests);
+        // Even a verification read of 'absent' cannot rule out a delayed
+        // manifest PUT. The single writer has no competing publisher.
+        if status_unknown || attempted_manifest {
+            if !self
+                .puts
+                .iter()
+                .any(|put| put.path.starts_with(self.prefix))
+            {
+                return Err(fail(
+                    "harness",
+                    n,
+                    format_args!(
+                        "no {} PUTs recorded before publication of {}",
+                        self.prefix, step.op
+                    ),
+                ));
+            }
+            for put in &self.puts {
+                let path = &put.path;
+                if (path.starts_with(self.prefix) || put.area == Area::Transactions)
+                    && !after.contains_key(path)
+                {
+                    return Err(fail(
+                        "missing_files",
+                        n,
+                        format_args!(
+                            "{} reclaimed {path} while publication was uncertain",
+                            step.op
+                        ),
+                    ));
+                }
+            }
+            run.observe(n, "pending_write_preserved");
+        } else {
+            // A fragment whose final PUT lost its reply was never returned to
+            // the writer. Every previously completed fragment is still owned.
+            let lost_data: BTreeSet<_> = self
+                .puts
+                .iter()
+                .filter(|put| put.area == Area::Data && put.lost_reply)
+                .map(|put| put.path.as_str())
+                .collect();
+            let leaked: Vec<_> = after
+                .keys()
+                .filter(|path| {
+                    path.starts_with(self.prefix)
+                        && !self.before.contains_key(*path)
+                        && !lost_data.contains(path.as_str())
+                })
+                .collect();
+            if !leaked.is_empty() {
+                return Err(fail(
+                    "orphans",
+                    n,
+                    format_args!("{} left files before retry: {leaked:?}", step.op),
+                ));
+            }
+            run.observe(n, "failed_write_clean");
+        }
+        Ok(())
+    }
+}
+
 /// What a cleanup must remove and what it must leave, from the files the
 /// dataset holds before it starts.
 pub struct CleanupFiles {
@@ -868,27 +1048,6 @@ fn failed_deletions(incident: Option<&Incident>, fired: u64) -> Option<Area> {
         } if fired > 0 => Some(*area),
         _ => None,
     }
-}
-
-/// Whether an error the wrapper injected failed a read of index files: Lance
-/// skips an index it fails to open and still returns Ok.
-fn failed_an_index_read(incident: Option<&Incident>, fired: u64) -> bool {
-    fired > 0
-        && matches!(
-            incident,
-            Some(
-                Incident::Fail {
-                    method: Method::Get,
-                    area: Area::Indices,
-                    ..
-                } | Incident::CancelCall {
-                    method: Method::Get,
-                    area: Area::Indices,
-                    when: CancelWhen::Before,
-                    ..
-                }
-            )
-        )
 }
 
 /// A limit in force on a step.
@@ -1194,6 +1353,7 @@ impl Run {
             before,
             fired,
             right_after: None,
+            write_files: None,
         };
         Box::pin(self.conclude(n, step, end, rules)).await?;
         // Steps count from 1, their places in the plan from 0.
@@ -1318,6 +1478,7 @@ impl Run {
                     .map(|fragment| fragment.id as u32)
                     .collect()
             });
+        let mut write_files = WriteFiles::before(self, n, step).await?;
         let armed = self.arm_limit(n, step, before)?;
         let death = rules.dies.then(|| {
             let in_flight = matches!(
@@ -1339,14 +1500,25 @@ impl Run {
             self.die_if_a_self_test_says_so().await?;
         }
         let heap_start = start_heap_peak();
-        let outcome = self.execute(step.op, step.limit, Some(cancel)).await;
+        let mut outcome = self.execute(step.op, step.limit, Some(cancel)).await;
         self.state.end_operation();
         let heap_growth_kib = (heap_peak_bytes() - heap_start) >> 10;
-        let mut fired = self.state.disarm();
+        let (mut fired, puts) = self.state.disarm();
+        if let Some(files) = &mut write_files {
+            files.puts = puts;
+        }
         // Lifted before the line that says the operation ended: a death before
         // that line counts as a death during the operation, and no check runs
         // under the limit.
         fired += Box::pin(self.lift_limit(n, step, armed, &outcome)).await?;
+        // Simulate an optimizer swallowing the failed segment read (#10711).
+        if self.self_test == Some(&SKIPPED_OPTIMIZATION)
+            && matches!(step.op, Op::OptimizeIndices)
+            && fired > 0
+            && matches!(outcome, Outcome::Failed { .. })
+        {
+            outcome = Outcome::Ok(OpOutput::default());
+        }
         let (status_unknown, output) = match &outcome {
             Outcome::Failed { status_unknown, .. } => (*status_unknown, OpOutput::default()),
             Outcome::Ok(output) => (false, *output),
@@ -1362,7 +1534,7 @@ impl Run {
         if n == 2
             && let Some(test) = self.self_test
         {
-            self.inject(test).await;
+            self.inject(test, write_files.as_ref()).await;
         }
         if let Outcome::Panicked(message) = &outcome {
             return Err(fail("panic", n, message));
@@ -1378,6 +1550,7 @@ impl Run {
             before,
             fired,
             right_after,
+            write_files,
         };
         Box::pin(self.conclude(n, step, end, rules)).await
     }
@@ -1397,6 +1570,7 @@ impl Run {
             before,
             fired,
             right_after,
+            write_files,
         } = end;
         let incident = incident_label(step, rules);
         let shape = step.op.shape();
@@ -1466,7 +1640,7 @@ impl Run {
             outcome.name()
         ));
         for check in self.scenario.checks() {
-            check.after_step(self, n, step, &outcome, committed)?;
+            check.after_attempt(self, n, step, &outcome, after - before)?;
         }
         let lost = match (&outcome, shape) {
             (Outcome::Ok(_), CommitShape::Exactly1) => !committed,
@@ -1576,15 +1750,21 @@ impl Run {
         if committed {
             self.model.apply(&step.op);
         }
+        if !committed
+            && fired > 0
+            && let Outcome::Failed { status_unknown, .. } = &outcome
+            && let Some(files) = write_files
+        {
+            files.check(self, n, step, *status_unknown).await?;
+        }
         Box::pin(self.check_content(n)).await?;
         if let Op::Cleanup { .. } = step.op {
             let boundary = self.boundary_of_step(n)?;
             Box::pin(self.check_cleanup(n, step, false, &outcome, fired, boundary)).await?;
         }
         if let (Op::OptimizeIndices, Outcome::Ok(_)) = (step.op, &outcome) {
-            let read_failed = failed_an_index_read(step.incident.as_ref(), fired);
             let read_fragments = self.read_fragments.take();
-            Box::pin(self.check_optimized(n, read_failed, read_fragments.as_ref())).await?;
+            Box::pin(self.check_optimized(n, read_fragments.as_ref())).await?;
         }
         let retries = match shape {
             CommitShape::Exactly1 => !committed,
@@ -1621,6 +1801,9 @@ impl Run {
                     ),
                 ));
             }
+            for check in self.scenario.checks() {
+                check.after_attempt(self, n, step, &retry, retried - after)?;
+            }
             self.check_handle(n, &step.op, handle, retried)?;
             self.journal
                 .line(format_args!("step={n} retry outcome=ok version={retried}"));
@@ -1633,7 +1816,7 @@ impl Run {
                 Box::pin(self.check_cleanup(n, step, true, &retry, 0, boundary)).await?;
             }
             if let Op::OptimizeIndices = step.op {
-                Box::pin(self.check_optimized(n, false, None)).await?;
+                Box::pin(self.check_optimized(n, None)).await?;
             }
         }
         // A new index or segment must leave the files of the ones the versions
@@ -1853,7 +2036,7 @@ impl Run {
 
     /// Injects the defect of a self-test that acts after the operation of step 2.
     /// Others act before it, after the final cleanup, or in a later process.
-    async fn inject(&mut self, test: &SelfTest) {
+    async fn inject(&mut self, test: &SelfTest, write_files: Option<&WriteFiles>) {
         self.journal.line(format_args!("self_test={}", test.name));
         if *test == HANG {
             std::future::pending::<()>().await;
@@ -1961,6 +2144,60 @@ impl Run {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             self.state.disarm();
+        } else if [FAILED_INDEX_FILES, FAILED_APPEND_FILES, FAILED_FRAGMENT].contains(test) {
+            let files = write_files.expect("a snapshot before the write");
+            // Recreate an actual output. In a multi-fragment append, the
+            // completed fragment must be removed even if the next PUT lost its reply.
+            let victim = files
+                .puts
+                .iter()
+                .find(|put| {
+                    put.path.starts_with(files.prefix)
+                        && put.lost_reply == (*test == FAILED_INDEX_FILES)
+                        && !files.before.contains_key(&put.path)
+                })
+                .expect("a file owned by the failed write");
+            let path = ObjectPath::from(format!("{}/{}", self.root, victim.path));
+            let store = self
+                .ds
+                .object_store(None)
+                .await
+                .expect("the store of the dataset");
+            store
+                .put(&path, b"partial")
+                .await
+                .expect("leave a failed write behind");
+        } else if [
+            PENDING_APPEND_FILES,
+            PENDING_INDEX_FILES,
+            PENDING_TRANSACTION,
+            DAMAGED_INDEX,
+        ]
+        .contains(test)
+        {
+            let files = write_files.expect("a snapshot before the write");
+            let prefix = if *test == PENDING_TRANSACTION {
+                "_transactions/"
+            } else {
+                files.prefix
+            };
+            let written = paths(self.ds.all_files().await)
+                .await
+                .expect("list the write");
+            let victim = written
+                .iter()
+                .find(|path| {
+                    path.starts_with(prefix)
+                        && files.before.contains_key(*path) == (*test == DAMAGED_INDEX)
+                })
+                .expect("a file the failed write must preserve");
+            let store = self
+                .ds
+                .object_store(None)
+                .await
+                .expect("the store of the dataset");
+            let path = ObjectPath::from(format!("{}/{victim}", self.root));
+            store.delete(&path).await.expect("remove a protected file");
         } else if *test == MODEL_MISMATCH {
             self.model.live.pop_first();
         } else if *test == COLUMN_MISMATCH {
@@ -2120,18 +2357,19 @@ impl Run {
                 ));
             }
         }
+        if swept && delete_unverified {
+            Box::pin(self.check_orphans(n)).await?;
+        }
         Box::pin(self.check_kept_versions(n)).await
     }
 
     /// An index optimization that returned Ok leaves no fragment out of an index,
     /// and on a stale handle none of those its version held that are still
-    /// there. Lance skips an index it fails to open and still returns Ok, so
-    /// after an injected error reading index files, one left out is only
-    /// reported.
+    /// there. Opening a supported segment may fail, but an optimization that
+    /// swallowed a read error and skipped that index cannot report success.
     async fn check_optimized(
         &self,
         n: usize,
-        read_failed: bool,
         read_fragments: Option<&RoaringBitmap>,
     ) -> Result<(), Failure> {
         let ds = self.open_verifier(n).await?;
@@ -2162,13 +2400,6 @@ impl Run {
             }
         }
         if left_out.is_empty() {
-            return Ok(());
-        }
-        if read_failed {
-            self.journal.line(format_args!(
-                "step={n} observation=optimize_left_unindexed detail={}",
-                left_out.join("; ")
-            ));
             return Ok(());
         }
         Err(fail(

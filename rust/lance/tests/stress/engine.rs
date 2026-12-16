@@ -122,9 +122,9 @@ impl ChildPlan {
         // else the child inherits sets one.
         let record = Env::from([(ENV_SET, vars.get(ENV_SET).unwrap_or_default())]);
         let knobs = Knobs::resolve(scenario, &record).unwrap_or_else(|error| panic!("{error}"));
-        // A self-test arms no incident, so that only the injected defect can fail
-        // it, and plans as if nothing were selected. A calibration plans no limit,
-        // and reports what each operation uses.
+        // A self-test draws no random incident and ignores the selection. It
+        // can still arm the specific fault needed to expose its planted defect.
+        // A calibration plans no limit and reports what each operation uses.
         let focus = match self_test {
             Some(_) => BTreeSet::new(),
             None => Selection::read(vars).focus().clone(),
@@ -486,8 +486,6 @@ pub struct ContentRules {
     /// cleanup keeps: in `heap_growth` and `soak` the map would count as growth
     /// of the heap, and `concurrency` checks its history itself.
     pub digests: bool,
-    /// A file the store does not list fails the seed after a cleanup.
-    pub hidden_files_fail: bool,
 }
 
 /// FNV-1a of a rendered plan, in hex.
@@ -560,6 +558,8 @@ pub const CLASSES: &[&str] = &[
 pub const OBSERVATIONS: &[&str] = &[
     // The step engine.
     "fault_absorbed",
+    "failed_write_clean",
+    "pending_write_preserved",
     "delay_absorbed",
     "cancel_missed",
     "kill_missed",
@@ -579,11 +579,8 @@ pub const OBSERVATIONS: &[&str] = &[
     "tmp_after_kill",
     "hidden_after_kill",
     "hidden_after_cleanup",
-    "orphan_transactions",
-    "orphan_deletions",
     "index_dir_extra",
     "expired_version_broken",
-    "optimize_left_unindexed",
     "hung_read_left_behind",
     // `concurrency`.
     "legal_error:",

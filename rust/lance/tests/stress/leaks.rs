@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use lance_io::spill::{SpillMetrics, SpillUsage};
+
 static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
 static PEAK_BYTES: AtomicIsize = AtomicIsize::new(0);
 
@@ -155,6 +157,15 @@ impl Snapshot {
         }
     }
 
+    // A session's LocalSpillStore keeps one directory from the first spill
+    // until the session closes. The final quiesce still requires it to be gone.
+    fn spill_idle(&self, usage: &SpillUsage) -> bool {
+        self.tmp_files.is_empty()
+            && self.tmp_dirs == usize::from(usage.files_created > 0)
+            && usage.live_files == 0
+            && usage.charged_bytes == 0
+    }
+
     pub fn line(&self) -> String {
         format!(
             "tasks={} tmp_files={} tmp_dirs={} fds={} threads={} rss_kib={} hwm_kib={}",
@@ -188,11 +199,16 @@ pub async fn quiesce(baseline_tasks: usize, tmp: &Path, timeout: Duration) -> (S
 }
 
 /// Waits until the counts of tokio tasks and of threads hold for `still`, with the
-/// temporary directory empty, or until `timeout` passes. A long-lived session keeps
+/// session's spill store idle, or until `timeout` passes. A long-lived session keeps
 /// tasks of its own as long as its caches hold what they serve, so there is no
 /// count to wait for; a `still` longer than the blocking pool keeps an idle thread
 /// lets the threads of the last operations go first.
-pub async fn settle(tmp: &Path, still: Duration, timeout: Duration) -> (Snapshot, Duration) {
+pub async fn settle(
+    tmp: &Path,
+    spills: &SpillMetrics,
+    still: Duration,
+    timeout: Duration,
+) -> (Snapshot, Duration) {
     const POLL: Duration = Duration::from_millis(50);
     let started = Instant::now();
     let mut last = None;
@@ -204,8 +220,7 @@ pub async fn settle(tmp: &Path, still: Duration, timeout: Duration) -> (Snapshot
             last = Some(counts);
             since = Instant::now();
         }
-        let quiet =
-            since.elapsed() >= still && snapshot.tmp_files.is_empty() && snapshot.tmp_dirs == 0;
+        let quiet = since.elapsed() >= still && snapshot.spill_idle(&spills.snapshot());
         if quiet || started.elapsed() >= timeout {
             return (snapshot, started.elapsed());
         }
@@ -263,4 +278,49 @@ fn status_kib(status: &str, key: &str) -> u64 {
         .and_then(|value| value.split_whitespace().next())
         .and_then(|value| value.parse().ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use lance_io::spill::{LocalSpillStore, SpillStore};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn soak_waits_for_spill_files_and_unrelated_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = LocalSpillStore::default().with_parent_dir(tmp.path());
+        let metrics = store.metrics();
+        let idle = || Snapshot::take(tmp.path()).spill_idle(&metrics.snapshot());
+        assert!(idle());
+
+        let extra = tempfile::tempdir_in(tmp.path()).unwrap();
+        assert!(!idle());
+        drop(extra);
+        let (writer, spill) = store.new_spill().await.unwrap();
+        assert!(!idle());
+        let live = metrics.snapshot();
+        drop((writer, spill));
+        let empty = Snapshot::take(tmp.path());
+        assert!(empty.spill_idle(&metrics.snapshot()));
+        assert!(!empty.spill_idle(&live));
+        assert!(!empty.spill_idle(&SpillUsage {
+            charged_bytes: 1,
+            ..metrics.snapshot()
+        }));
+
+        let extra = tempfile::tempdir_in(tmp.path()).unwrap();
+        assert!(!idle());
+        drop(extra);
+        let file = tempfile::NamedTempFile::new_in(tmp.path()).unwrap();
+        assert!(!idle());
+        drop(file);
+
+        let (held, _) = quiesce(0, tmp.path(), Duration::ZERO).await;
+        assert_eq!(held.tmp_dirs, 1);
+        drop(store);
+        let (released, _) = quiesce(0, tmp.path(), Duration::ZERO).await;
+        assert_eq!(released.tmp_dirs, 0);
+        assert!(released.tmp_files.is_empty());
+    }
 }

@@ -16,8 +16,7 @@ Input: a run directory `<scenario>-<date>-<time>-<pid>/`, a CI artifact holding 
    - an OOM kill that no planned limit explains (`journalctl -u systemd-oomd`, `dmesg`).
 4. **Check what is known.** What the code excuses or avoids names its issue:
    - the cleanup boundary, and the order of round 1, that avoid #3718;
-   - the duplicate key that Lance allows where none is declared (#5633);
-   - the observations `hidden_after_kill`, `hidden_after_cleanup` (#10587) and `optimize_left_unindexed` (#10711).
+   - the duplicate key that Lance allows where none is declared (#5633).
 
    Then search lance-format/lance for the mechanism: `gh issue list --search '<words> in:title,body'` and `gh pr list --search ...`, open and recently closed.
 5. **Read the evidence**, in this order:
@@ -54,7 +53,7 @@ Input: a run directory `<scenario>-<date>-<time>-<pid>/`, a CI artifact holding 
 | `error_without_fault`, `retry_failed` | The error in the detail. In `concurrency`, the conflicts that `rust/lance/src/io/commit/conflict_matrix/cases.rs` allows. |
 | `stale_handle` | The operation's lines in `steps.log`. |
 | `missing_files` | The delete of the missing file in `calls.log`, and the cleanup or death behind it. |
-| `orphans` | The files in the detail: their area, and their time against the oldest manifest kept. Hidden files are on the `hidden_after_cleanup` line. |
+| `orphans` | Compare the files before retry with the failed operation and the manifest PUT in `calls.log`. After cleanup, check `hidden_after_cleanup` and files without a retained reference, regardless of age. |
 | `unreadable`, `validate`, `cleanup`, `setup` | The error in the detail, and `stderr.log`. |
 | `index_not_used` | The plan in the detail. |
 | `memory_events` | `memory.log`, against the limit of the step. |
@@ -88,14 +87,14 @@ Counts in `summary.txt`, and `observation=` lines in `steps.log`. They are not f
 | `gate_timeout` | A planned wait gave up after `concurrency.gate_limit`, 10 s by default. Many mean a plan that cannot hold. |
 | `spill:<op>`, `failed_deletes_under_limit` | Under a limit, an operation spilled, or the kernel refused an unlink with ENOMEM. |
 | `orphans_after_kill`, `tmp_after_kill` | What a death left before the cleanup. |
-| `hidden_after_kill`, `hidden_after_cleanup` | `name#digits` files of a killed local write, which listings hide (#10587). In `soak`, which kills nothing, one after a cleanup fails the seed as `orphans`. |
-| `orphan_transactions`, `orphan_deletions` | Files newer than the oldest manifest kept, which cleanup does not list yet. |
+| `hidden_after_kill`, `hidden_after_cleanup` | Local staging files such as `name#digits` survive a kill outside ordinary listings. Any left after full cleanup fail the seed as `orphans` (#10591). |
+| `failed_write_clean` | A failed index build or append preserved prior files and reclaimed its own output before retry. A PUT whose reply was lost may leave an unfinished data fragment until full cleanup. |
+| `pending_write_preserved` | A failed manifest PUT left every output file available in case the commit lands later. |
 | `index_dir_extra` | A file in an index directory that its index does not list. |
 | `expired_version_broken` | A cleanup that stopped half way left an expired version without some of its files. Cleanup deletes files before manifests, by design. |
-| `optimize_left_unindexed` | After an injected read error, an index optimization skipped an index and returned Ok (#10711). |
 | `hung_read_left_behind` | A hung read of a data or index file outlived a dropped scan. Lance's I/O scheduler does this by design. |
 | `soak_retry:<op>`, `soak_gave_up:<op>` | `soak`: an operation lost a conflict and retried, or one that changes no rows gave up after 4 tries. |
-| `soak_unsettled` | `soak`: a sample waited its 5 s for quiet and measured what was still starting or ending. |
+| `soak_unsettled` | `soak`: a sample reached its wait limit. Check the `soak scratch` line for live files, charged bytes or extra directories. A session keeps one empty directory after its first spill until it closes. |
 
 ## Report
 

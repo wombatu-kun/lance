@@ -18,7 +18,6 @@ use lance::dataset::{WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_io::object_store::ObjectStoreParams;
 use object_store::path::Path as ObjectPath;
-use object_store::{PutOptions, PutPayload};
 use roaring::RoaringBitmap;
 
 use crate::harness::CALLS_LOG;
@@ -42,6 +41,22 @@ pub const ORPHAN: SelfTest = SelfTest {
     name: "orphan",
     expected: &["orphans"],
     reason: None,
+    verify: nothing_more,
+};
+
+/// Both files are younger than the manifest the final cleanup kept.
+pub const RECENT_ORPHANS: SelfTest = SelfTest {
+    name: "recent_orphans",
+    expected: &["orphans"],
+    reason: Some("_transactions/self-test.txn"),
+    verify: |report| assert!(report.detail.contains("_deletions/self-test.arrow")),
+};
+
+/// An interrupted upload invisible to the object store's ordinary listing.
+pub const HIDDEN_STAGING: SelfTest = SelfTest {
+    name: "hidden_staging",
+    expected: &["orphans"],
+    reason: Some("files the store does not list"),
     verify: nothing_more,
 };
 
@@ -238,10 +253,8 @@ impl Run {
 
     /// A local object store writes `name` by way of a file `name#digits`, and
     /// its listings hide those. So a death inside a write can leave a file that
-    /// neither a listing nor a cleanup through the store ever sees: only the
-    /// file system tells.
-    /// Files on the disk that the store does not list, such as a staged upload;
-    /// how many there are.
+    /// ordinary listings miss. Check the filesystem independently of the
+    /// cleanup traversal that should remove it.
     pub fn observe_hidden_files(
         &self,
         n: usize,
@@ -731,22 +744,28 @@ impl Run {
             ));
         }
         self.check_expired_gone(n, self.expired_below, 0).await?;
-        if self.self_test == Some(&ORPHAN) {
+        if self.self_test == Some(&HIDDEN_STAGING) {
+            fs::write(
+                self.seed_dir().join("dataset/data/abandoned.lance#42"),
+                b"partial",
+            )
+            .expect("plant a hidden staging file");
+        }
+        let orphans: &[&str] = match self.self_test {
+            Some(test) if *test == ORPHAN => &["data/self-test-orphan.lance"],
+            Some(test) if *test == RECENT_ORPHANS => {
+                &["_transactions/self-test.txn", "_deletions/self-test.arrow"]
+            }
+            _ => &[],
+        };
+        for path in orphans {
             let store = self
                 .ds
                 .object_store(None)
                 .await
                 .map_err(|error| fail("unreadable", n, error))?;
-            let path = ObjectPath::from(format!("{}/data/self-test-orphan.lance", self.root));
-            store
-                .inner
-                .put_opts(
-                    &path,
-                    PutPayload::from_static(b"orphan"),
-                    PutOptions::default(),
-                )
-                .await
-                .expect("plant an orphan");
+            let path = ObjectPath::from(format!("{}/{path}", self.root));
+            store.put(&path, b"orphan").await.expect("plant an orphan");
         }
         self.check_orphans(n).await?;
         Box::pin(self.check_content(n)).await?;
@@ -764,7 +783,7 @@ impl Run {
             .await
             .map_err(|error| fail("unreadable", n, error))?;
         let hidden = self.observe_hidden_files(n, "hidden_after_cleanup", &listed);
-        if self.content.hidden_files_fail && hidden > 0 {
+        if hidden > 0 {
             return Err(fail(
                 "orphans",
                 n,
@@ -773,38 +792,15 @@ impl Run {
                 ),
             ));
         }
-        // As cleanup takes it: the earliest commit time of the versions it keeps,
-        // which a clock that stepped back makes other than that of the oldest one.
-        let cutoff = verifier
-            .versions()
-            .await
-            .map_err(|error| fail("unreadable", n, error))?
-            .iter()
-            .map(|version| version.timestamp.timestamp_micros())
-            .min()
-            .unwrap_or(i64::MAX);
-        let all = file_times(verifier.all_files().await)
-            .await
-            .map_err(|error| fail("unreadable", n, error))?;
         let tracked = paths(verifier.tracked_files().await)
             .await
             .map_err(|error| fail("unreadable", n, error))?;
-        let mut orphans = Vec::new();
-        for (path, modified) in &all {
-            // A version hint is rewritten in place rather than referenced.
-            if tracked.contains(path) || path.ends_with("latest_version_hint.json") {
-                continue;
-            }
-            match path.split('/').next() {
-                // Cleanup lists these only up to that time, to the nanosecond
-                // (`listing_unmodified_since` in `cleanup.rs`), and these times
-                // are in microseconds.
-                Some(area @ ("_transactions" | "_deletions")) if *modified >= cutoff => {
-                    self.observe(n, &format!("orphan{area}"));
-                }
-                _ => orphans.push(path.clone()),
-            }
-        }
+        // With delete_unverified, even transaction and deletion files newer
+        // than every retained manifest must go. The hint is updated in place.
+        let orphans: Vec<_> = listed
+            .keys()
+            .filter(|path| !tracked.contains(*path) && !path.ends_with("latest_version_hint.json"))
+            .collect();
         if !orphans.is_empty() {
             return Err(fail(
                 "orphans",
@@ -823,13 +819,13 @@ impl Run {
                 continue;
             };
             let directory = format!("_indices/{}/", index.uuid);
-            let listed: BTreeSet<String> = files
+            let registered: BTreeSet<String> = files
                 .iter()
                 .map(|file| format!("{directory}{}", file.path))
                 .collect();
-            for path in all
+            for path in listed
                 .keys()
-                .filter(|path| path.starts_with(&directory) && !listed.contains(*path))
+                .filter(|path| path.starts_with(&directory) && !registered.contains(*path))
             {
                 self.journal.line(format_args!(
                     "step={n} observation=index_dir_extra path={path}"

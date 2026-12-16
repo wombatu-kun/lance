@@ -616,8 +616,17 @@ impl Gate {
     }
 }
 
+/// A PUT made while a storage fault was armed. The attempted manifest and
+/// any lost data replies determine which files the caller still owns.
+pub struct PutAttempt {
+    pub area: Area,
+    pub path: String,
+    pub lost_reply: bool,
+}
+
 struct Armed {
     incident: Incident,
+    puts: Vec<PutAttempt>,
     cancellation: Cancellation,
     gate: Option<Gate>,
     matched: u64,
@@ -942,6 +951,7 @@ impl IncidentState {
         };
         *self.armed.lock().unwrap() = incident.map(|incident| Armed {
             incident,
+            puts: Vec::new(),
             cancellation: Cancellation {
                 cancel: cancel.clone(),
                 released,
@@ -1031,8 +1041,8 @@ impl IncidentState {
     }
 
     /// Disarms the incident, releases every call it held back, and returns
-    /// how many times it fired.
-    pub fn disarm(&self) -> u64 {
+    /// how many times it fired and the PUTs observed under a storage fault.
+    pub fn disarm(&self) -> (u64, Vec<PutAttempt>) {
         let armed = self.armed.lock().unwrap().take();
         if let Some(death) = armed
             .as_ref()
@@ -1040,11 +1050,13 @@ impl IncidentState {
         {
             death.stand_down();
         }
-        let fired = armed.map_or(0, |armed| armed.fired);
+        let result = armed
+            .map(|armed| (armed.fired, armed.puts))
+            .unwrap_or_default();
         if let Some(release) = self.release.lock().unwrap().take() {
             release.send_replace(true);
         }
-        fired
+        result
     }
 
     fn area(&self, location: &Path) -> Area {
@@ -1082,7 +1094,20 @@ impl IncidentState {
             self.writes.fetch_add(1, Ordering::SeqCst);
         }
         let (action, matched) = match self.armed.lock().unwrap().as_mut() {
-            Some(armed) => armed.on_call(method, area),
+            Some(armed) => {
+                let (action, matched) = armed.on_call(method, area);
+                if method == Method::Put
+                    && matches!(armed.incident, Incident::Fail { .. })
+                    && let Some(path) = location.as_ref().strip_prefix(&self.root)
+                {
+                    armed.puts.push(PutAttempt {
+                        area,
+                        path: path.trim_start_matches('/').to_owned(),
+                        lost_reply: matches!(action, Action::FailAfter(_)),
+                    });
+                }
+                (action, matched)
+            }
             None => (Action::Proceed, None),
         };
         match matched {

@@ -80,7 +80,7 @@ Each scenario writes `<scenario>-<date>-<time>-<pid>/` under `LANCE_STRESS_ARTIF
 | `seed-<n>/replay.sh` | The command that replays the seed, and a commented one that runs it in one process for gdb or rr. |
 | `seed-<n>/threads.txt`, `stacks.txt` | After a hang: the thread states and, when gdb can attach, the stacks. |
 | `seed-<n>/cgroup.log`, `memory.log` | The cgroup's memory every 200 ms under a cgroup limit, and Lance's memory events in `memory_limits` and `process_kill`. The last start without an end is where a killed process stood. |
-| `seed-<n>/soak.csv`, `soak-seed-<n>.csv` | `soak`: one row per sample, with the series it judges and the counts it only records. The parent copies it next to `summary.txt`. |
+| `seed-<n>/soak.csv`, `soak-seed-<n>.csv` | `soak`: one row per sample, with the series it judges and the counts it only records. The parent copies it next to `summary.txt`. The `soak scratch` lines in `steps.log` record spill usage and temporary paths by count. After the first spill the session can keep one empty directory until it closes. |
 
 ## Reading summary.txt
 
@@ -141,11 +141,11 @@ The classes `harness` and `plan_changed`, a `dead` or `undeclared` line, and a h
 | `retry_failed` | The retry of a failed step failed, or so did an operation run alone after a legal conflict. |
 | `version_jump` | The versions moved in a way the operations cannot explain, versions are gone that no cleanup could take, or the ways to find the latest version disagree. |
 | `stale_handle` | An operation returned Ok, but its handle is not on the version it made. |
-| `missing_files` | A manifest references files that are gone. |
-| `orphans` | A cleanup left files that nothing references. |
+| `missing_files` | A manifest references missing files, a failed write damaged earlier files, or a commit whose outcome is uncertain lost its output. |
+| `orphans` | An unsuccessful write left new files before retry, or full cleanup left unreferenced files, including hidden local staging files. |
 | `unreadable`, `validate`, `cleanup` | Reading the dataset or `Dataset::validate` failed; a cleanup failed, took what it had to keep, or left what it had to take. |
 | `index_not_used` | A query that has to use an index did not. |
-| `memory_events` | An index build's memory events are missing, or disagree with its limit, its commit or its progress. |
+| `memory_events` | An operation's memory events are missing or disagree with its identity, stages, limit, commit or progress. |
 | `heap_growth` | The heap grew over cycles of the same work. |
 | `soak_growth` | In `soak`, a series grew from the middle third of the run to the last by more than its tolerance, a cache held more than its capacity, or the maintenance at the end left more than one fragment, or more than one segment of an index. |
 | `task_leak`, `tmp_leak`, `fd_leak` | Tasks, temporary files or descriptors outlived the step. |

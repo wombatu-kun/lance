@@ -6,6 +6,7 @@
 
 use crate::engine::data::{SMALL, Scale};
 use crate::engine::ops::{IndexKind, Op};
+use crate::engine::run::HIDDEN_STAGING;
 use crate::engine::steps::{
     self, FOREIGN_KILL, KILL_THEN_MISSING_FILE, OpMix, Other, StepCheck, StepPlanner, StepRules,
     TROUBLE, cancel_point,
@@ -20,8 +21,10 @@ pub const SCENARIO: &dyn Scenario = &ProcessKill;
 
 self_tests! {
     foreign_kill: FOREIGN_KILL,
+    hidden_staging: HIDDEN_STAGING,
     kill_then_missing_file: KILL_THEN_MISSING_FILE,
     memory_events: memory_events::SELF_TEST,
+    memory_commit: memory_events::MISSING_COMMIT,
 }
 
 struct ProcessKill;
